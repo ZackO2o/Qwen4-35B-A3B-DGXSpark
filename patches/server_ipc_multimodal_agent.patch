@@ -1,0 +1,97 @@
+diff --git a/server/server_ipc.py b/server/server_ipc.py
+index e1fbcf4..24de3db 100644
+--- a/server/server_ipc.py
++++ b/server/server_ipc.py
+@@ -229,7 +229,7 @@ class Qwen4VisionSidecar:
+         self._device = "cpu"
+         self._spatial_merge = 2
+         self._lru: OrderedDict[bytes, tuple[int, int, int, bytes, int]] = OrderedDict()
+-        self._lru_cap = 64
++        self._lru_cap = 256
+ 
+     @staticmethod
+     def _select_device() -> str:
+@@ -290,15 +290,18 @@ class Qwen4VisionSidecar:
+                 flush=True,
+             )
+ 
+-    def _forward_image(self, image):
++    def _forward_preprocessed(self, img_inputs):
+         import torch
+-        img_inputs = self._proc.image_processor(images=[image], return_tensors="pt")
+-        pv = img_inputs["pixel_values"].to(self._device, dtype=torch.bfloat16)
+-        thw = img_inputs["image_grid_thw"].to(self._device)
++        pv = img_inputs["pixel_values"].to(self._device, dtype=torch.bfloat16, non_blocking=True)
++        thw = img_inputs["image_grid_thw"].to(self._device, non_blocking=True)
+         with torch.inference_mode():
+             vout = self._vis(pv, grid_thw=thw)
+         return vout.pooler_output, img_inputs["image_grid_thw"][0].tolist()
+ 
++    def _forward_image(self, image):
++        img_inputs = self._proc.image_processor(images=[image], return_tensors="pt")
++        return self._forward_preprocessed(img_inputs)
++
+     def preload(self) -> None:
+         self._ensure_loaded()
+         if self._device == "cuda:0":
+@@ -350,13 +353,15 @@ class Qwen4VisionSidecar:
+         raw_bytes = self._decode_image_bytes(src)
+         img_hash_u64 = int.from_bytes(hashlib.blake2b(raw_bytes, digest_size=8).digest(), "little") | 1
+         pil_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
++        # Run CPU image preprocessing outside GPU lock for parallel multi-request vision throughput
++        img_inputs = self._proc.image_processor(images=[pil_img], return_tensors="pt")
+ 
+         with self._lock:
+             hit2 = self._lru.get(key)
+             if hit2 is not None:
+                 self._lru.move_to_end(key)
+                 return hit2
+-            po, thw_cpu = self._forward_image(pil_img)
++            po, thw_cpu = self._forward_preprocessed(img_inputs)
+             cat_po = torch.cat(po, dim=0) if isinstance(po, (list, tuple)) else po
+             cat_po = cat_po.to(dtype=torch.bfloat16).contiguous()
+             sm = self._spatial_merge
+@@ -2189,6 +2194,15 @@ def create_app(
+         stops, validator = _chat_controls(req, messages)
+         logprobs_top = _chat_logprobs(req)
+         tools = req.get("tools", None)
++        tc_spec = req.get("tool_choice")
++        if tc_spec == "none" or (isinstance(tc_spec, dict) and tc_spec.get("type") == "none"):
++            tools = None
++        elif isinstance(tc_spec, dict) and tc_spec.get("type") == "function" and isinstance(tools, list):
++            want_fn = (tc_spec.get("function") or {}).get("name")
++            if want_fn:
++                filtered = [t for t in tools if isinstance(t, dict) and (t.get("function") or {}).get("name") == want_fn]
++                if filtered:
++                    tools = filtered
+         tpl_kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+         extra_tpl = req.get("chat_template_kwargs")
+         explicit_think: bool | None = None
+@@ -2621,6 +2635,16 @@ def create_app(
+ 
+         oai_tools: list[dict[str, Any]] = []
+         raw_tools = req.get("tools")
++        anth_tc = req.get("tool_choice")
++        if isinstance(anth_tc, dict):
++            if anth_tc.get("type") == "none":
++                raw_tools = None
++            elif anth_tc.get("type") == "tool" and isinstance(raw_tools, list):
++                want_t = anth_tc.get("name")
++                if want_t:
++                    filtered = [t for t in raw_tools if isinstance(t, dict) and t.get("name") == want_t]
++                    if filtered:
++                        raw_tools = filtered
+         if isinstance(raw_tools, list):
+             for t in raw_tools:
+                 if not isinstance(t, dict):
+@@ -3064,4 +3088,9 @@ if __name__ == "__main__":
+         args.ipc_sock, args.tokenizer, args.served_model_name, args.default_rsm,
+         max_batch=args.max_batch, max_ctx=args.max_ctx, preload_vision=args.preload_vision,
+     )
+-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
++    @app.on_event("startup")
++    async def _tune_threadpool():
++        import anyio
++        anyio.to_thread.current_default_thread_limiter().total_tokens = 96
++    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False,
++                loop="uvloop", http="httptools", backlog=2048)

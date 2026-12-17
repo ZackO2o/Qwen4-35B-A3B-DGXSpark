@@ -1,0 +1,44 @@
+diff --git a/src/q4_weight_loader.cpp b/src/q4_weight_loader.cpp
+index 9e1dafd..b74bfd5 100644
+--- a/src/q4_weight_loader.cpp
++++ b/src/q4_weight_loader.cpp
+@@ -51,7 +51,8 @@ static inline void wl_drop_mapped_pages(const void* ptr, size_t len) {
+     const uintptr_t a = reinterpret_cast<uintptr_t>(ptr);
+     const uintptr_t start = a & ~(static_cast<uintptr_t>(page) - 1u);
+     const uintptr_t end = (a + len + page - 1u) & ~(static_cast<uintptr_t>(page) - 1u);
+-    (void)::madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), MADV_DONTNEED);
++    // GB10 Linux 7.0 fix: do not MADV_DONTNEED mid-load before cudaMemcpy(H2D); launcher evicts after ready.
++    (void)start; (void)end;
+ #else
+     (void)ptr;
+     (void)len;
+@@ -64,7 +65,7 @@ static inline void wl_fadvise_drop_range(int fd, uint64_t off, uint64_t len) {
+     const uint64_t kChunk = 32ull << 20;
+     while (len > 0) {
+         const uint64_t n = (len > kChunk) ? kChunk : len;
+-        (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_DONTNEED);
++        (void)fd; (void)off; (void)n;
+         off += n;
+         len -= n;
+     }
+@@ -77,7 +78,7 @@ static inline void wl_fadvise_drop_range(int fd, uint64_t off, uint64_t len) {
+ 
+ static inline void wl_fadvise_drop_all(int fd) {
+ #if defined(__linux__)
+-    if (fd >= 0) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
++    (void)fd;
+ #else
+     (void)fd;
+ #endif
+@@ -467,6 +468,11 @@ private:
+         void* p = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+         if (p == MAP_FAILED) { perror("mmap"); close(fd); return false; }
+         madvise(p, static_cast<size_t>(st.st_size), MADV_SEQUENTIAL);
++#ifndef MADV_POPULATE_READ
++#define MADV_POPULATE_READ 22
++#endif
++        if (madvise(p, static_cast<size_t>(st.st_size), MADV_POPULATE_READ) != 0)
++            madvise(p, static_cast<size_t>(st.st_size), MADV_WILLNEED);
+ 
+         uint64_t hdr_len = 0;
+         memcpy(&hdr_len, p, sizeof(uint64_t));

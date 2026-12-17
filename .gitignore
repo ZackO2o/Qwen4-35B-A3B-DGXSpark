@@ -1,0 +1,10 @@
+# Python / Build / Runtime
+__pycache__/
+*.py[cod]
+*.log
+*.pids
+*.bak
+.DS_Store
+models/
+quant_cal/
+.env
